@@ -23,6 +23,7 @@ target_sources(${PROJECT_NAME}
         renderPassResolver.cpp
         sampler.cpp
         sceneIndex/renderPassSceneIndex.cpp
+        selectionProfiler.cpp
         shader.cpp
         tokens.cpp
         usdImagingDelegateProducer.cpp
