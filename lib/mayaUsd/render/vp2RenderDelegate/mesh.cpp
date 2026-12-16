@@ -34,6 +34,7 @@
 #include <pxr/imaging/hd/smoothNormals.h>
 #include <pxr/imaging/hd/version.h>
 #include <pxr/imaging/hd/vertexAdjacency.h>
+#include <pxr/imaging/pxOsd/meshTopologyValidation.h>
 #include <pxr/pxr.h>
 #include <pxr/usdImaging/usdImaging/version.h>
 #if !defined(USD_IMAGING_API_VERSION) || USD_IMAGING_API_VERSION < 18
@@ -50,6 +51,7 @@
 #include <maya/MProfiler.h>
 #include <maya/MSelectionMask.h>
 
+#include <algorithm>
 #include <numeric>
 #include <type_traits>
 
@@ -259,6 +261,43 @@ bool _IsUnsharedVertexLayoutRequired(const PrimvarInfoMap& primvarInfo)
     }
 
     return false;
+}
+
+//! Returns \p topology, or an empty topology if its face vertex data is invalid. The face vertex
+//! counts and indices come from scene data and drive the lookup tables, adjacency data and
+//! vertex buffers, which assume non-negative values whose counts add up to the number of indices.
+//! Indices past the last point are tolerated: the lookup tables grow to fit them and primvar
+//! reads are bounds checked.
+HdMeshTopology _ValidateFaceVertexData(const HdMeshTopology& topology, const SdfPath& meshId)
+{
+    using Code = PxOsdMeshTopologyValidation::Code;
+
+    std::vector<std::string> problems;
+    for (const auto& invalidation : topology.GetPxOsdMeshTopology().Validate()) {
+        if (invalidation.code == Code::InvalidFaceVertexIndicesElement
+            || invalidation.code == Code::InvalidFaceVertexIndicesSize) {
+            problems.push_back(invalidation.message);
+        }
+    }
+
+    // Validate() also reports faces with fewer than 3 vertices, which are skipped when
+    // triangulating, so only negative counts are rejected here.
+    const VtIntArray& faceVertexCounts = topology.GetFaceVertexCounts();
+    if (std::any_of(faceVertexCounts.cbegin(), faceVertexCounts.cend(), [](int count) {
+            return count < 0;
+        })) {
+        problems.push_back("Negative face vertex count");
+    }
+
+    if (problems.empty()) {
+        return topology;
+    }
+
+    for (const auto& problem : problems) {
+        TF_WARN("Not drawing mesh <%s>, invalid topology: %s", meshId.GetText(), problem.c_str());
+    }
+    return HdMeshTopology(
+        topology.GetScheme(), topology.GetOrientation(), VtIntArray(), VtIntArray());
 }
 
 //! Helper utility function to get number of edge indices
@@ -851,7 +890,8 @@ void HdVP2Mesh::Sync(
                 MProfiler::kColorC_L2,
                 _rprimId.asChar(),
                 "HdVP2Mesh::GetMeshTopology");
-            HdMeshTopology newTopology = GetMeshTopology(delegate);
+            HdMeshTopology newTopology
+                = _ValidateFaceVertexData(GetMeshTopology(delegate), GetId());
 
             // Test to see if the topology actually changed. If not, we don't have to do anything!
             // Don't test IsTopologyDirty anywhere below this because it is not accurate. Instead
